@@ -829,7 +829,9 @@ function render(d){
         <div class="t">${esc(i.title)}</div>
         ${i.status === 'downloading'
           ? `<div class="dl-bar"><div class="dl-bar-fill" style="width:${Math.max(2, i.progress || 0)}%"></div></div>`
-          : `<div class="s">${i.status === 'ready' ? '✅ ready' : '⏳ queued'}</div>`}
+          : `<div class="s" title="${esc(i.error || '')}">${i.status === 'ready' ? '✅ ready'
+              : i.status === 'failed' ? '⚠ failed' + (i.error ? ': ' + esc(i.error) : '')
+              : i.retrying ? '↻ retrying soon' : '⏳ queued'}</div>`}
       </div>
     </div>`).join('');
 }

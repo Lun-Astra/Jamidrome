@@ -391,6 +391,9 @@ def public_view(item, include_stream=False, session_id=None):
     v["navidrome_song_id"] = item.get("navidrome_song_id")
     v["from_queue"] = bool(item.get("from_queue"))
     v["source"] = "library" if str(item.get("video_id") or "").startswith("nd:") else "youtube"
+    if item.get("status") == "failed" or item.get("retry_after", 0) > time.time():
+        v["error"] = item.get("error")
+        v["retrying"] = item.get("status") == "queued"
     upvotes = item.get("upvotes") or []
     v["votes"] = len(upvotes)
     v["voted_by_me"] = bool(session_id) and session_id in upvotes
@@ -1164,16 +1167,23 @@ def download_track(item):
         return _run_with_progress(cmd, item["id"])
 
     r = attempt(YTDLP_POT_ARGS)
-    needs_fallback = r.returncode != 0 or not os.path.exists(out_path)
-    if needs_fallback and ("403" in (r.stderr or "") or "not available" in (r.stderr or "")):
-        # Same fallback Spotidrome relies on: the mweb client occasionally
-        # gets a probabilistic 403 from YouTube's anti-bot enforcement:
-        # android routes around it, at the cost of a real quality drop
-        # (legacy itag 18, ~96kbps AAC transcoded to FLAC) since android's
-        # proper adaptive audio streams are themselves currently blocked by
-        # a separate YouTube-side SABR restriction.
+    # Same fallback Spotidrome relies on: the mweb client occasionally gets a
+    # probabilistic 403 from YouTube's anti-bot enforcement: android routes
+    # around it, at the cost of a real quality drop (legacy itag 18, ~96kbps
+    # AAC transcoded to FLAC) since android's proper adaptive audio streams
+    # are themselves currently blocked by a separate YouTube-side SABR
+    # restriction. It used to run only after a 403 / "not available", so any
+    # other hiccup (a bot check, a timeout, the PO-token provider not
+    # answering) failed the request outright; now every failure tries
+    # android, then yt-dlp's own default clients.
+    for fallback in (_pot_args_for_client("android"), []):
+        if r.returncode == 0 and os.path.exists(out_path):
+            break
+        print(f"[jam] yt-dlp failed for {item.get('title')}, trying another client: "
+              f"{(r.stderr or '').strip().splitlines()[-1:] or ['?']}", flush=True)
+        _cleanup_downloaded_files(item["id"])
         _set_item_progress(item["id"], 0)  # fresh attempt, previous % is stale
-        r = attempt(_pot_args_for_client("android"))
+        r = attempt(fallback)
 
     if r.returncode != 0 or not os.path.exists(out_path):
         _cleanup_downloaded_files(item["id"])  # yt-dlp can leave behind a
@@ -1419,10 +1429,26 @@ def advance(expected_id=None):
         save_state()
 
 
+# A download that fails is tried again (DOWNLOAD_RETRY_DELAY seconds later)
+# before it's shown as failed.
+DOWNLOAD_ATTEMPTS = 3
+DOWNLOAD_RETRY_DELAY = 60
+
+
+def _short_error(e):
+    """The useful last line of a failure (yt-dlp's 'ERROR: ...'), without
+    file paths, short enough to show on the request page."""
+    lines = [l.strip() for l in str(e).splitlines() if l.strip()]
+    line = next((l for l in reversed(lines) if l.startswith("ERROR")), lines[-1] if lines else "unknown error")
+    line = re.sub(r"(?<![:/\w])(/[\w.\-]+){2,}", "…", line)   # file paths, not URLs
+    return line[:200]
+
+
 def download_worker_loop():
     while True:
         with state_lock:
-            queued = [i for i in state["queue"] if i["status"] == "queued"]
+            now = time.time()
+            queued = [i for i in state["queue"] if i["status"] == "queued" and i.get("retry_after", 0) <= now]
             item = min(queued, key=_queue_sort_key) if queued else None
             if item:
                 item["status"] = "downloading"
@@ -1467,9 +1493,16 @@ def download_worker_loop():
                 if item.get("removed"):
                     if item in state["queue"]:
                         state["queue"].remove(item)
+                elif item.get("download_attempts", 0) + 1 < DOWNLOAD_ATTEMPTS and "wrong video" not in str(e):
+                    # Most failures are YouTube being briefly difficult: back
+                    # in the queue, tried again a minute from now.
+                    item["download_attempts"] = item.get("download_attempts", 0) + 1
+                    item["status"] = "queued"
+                    item["retry_after"] = time.time() + DOWNLOAD_RETRY_DELAY
+                    item["error"] = _short_error(e)
                 else:
                     item["status"] = "failed"
-                    item["error"] = str(e)[:300]
+                    item["error"] = _short_error(e)
                     _promote_next_if_idle()  # a failed item must not block everything queued behind it
                 save_state()
             print(f"[jam] Download failed for {item.get('title')}: {e}", flush=True)
